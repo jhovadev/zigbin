@@ -28,7 +28,7 @@ pub fn build(b: *std.Build) void {
     // to our consumers. We must give it a name because a Zig package can expose
     // multiple modules and consumers will need to be able to specify which
     // module they want to access.
-    const mod = b.addModule("zigbin", .{
+    const mod = b.addModule("kawaiibin", .{
         // The root source file is the "entry point" of this module. Users of
         // this module will only be able to access public declarations contained
         // in this file, which means that if you have declarations that you
@@ -73,7 +73,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const exe = b.addExecutable(.{
-        .name = "zigbin",
+        .name = "kawaiibin",
         .root_module = b.createModule(.{
             // b.createModule defines a new module just like b.addModule but,
             // unlike b.addModule, it does not expose the module to consumers of
@@ -95,7 +95,7 @@ pub fn build(b: *std.Build) void {
                 // repeated because you are allowed to rename your imports, which
                 // can be extremely useful in case of collisions (which can happen
                 // importing modules from different packages).
-                .{ .name = "zigbin", .module = mod },
+                .{ .name = "kawaiibin", .module = mod },
             },
         }),
     });
@@ -150,9 +150,6 @@ pub fn build(b: *std.Build) void {
     mod_tests.root_module.addImport("zqlite", zqlite.module("zqlite"));
     mod_tests.root_module.addImport("httpz", httpz.module("httpz"));
     mod_tests.root_module.link_libc = true;
-    mod_tests.use_llvm = true;
-    mod_tests.use_lld = false;
-
     mod_tests.root_module.pic = true;
     // mod_tests.root_module.linkSystemLibrary("sqlite3", .{});
 
@@ -166,8 +163,6 @@ pub fn build(b: *std.Build) void {
         .root_module = exe.root_module,
     });
 
-    exe_tests.use_lld = false;
-    exe_tests.use_llvm = true;
     exe_tests.root_module.pic = true;
     // exe_tests.root_module.linkSystemLibrary("sqlite3", .{});
 

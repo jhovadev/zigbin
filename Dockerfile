@@ -47,15 +47,16 @@ RUN apt-get update -yq && \
 # copy ca certificates
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
-COPY --from=builder /app/zig-out/bin/zigbin /bin/zigbin
+COPY --from=builder /app/zig-out/bin/kawaiibin /bin/kawaiibin
 COPY --from=tini-stage /usr/bin/tini /usr/bin/tini
 
-RUN mkdir -p /app/data
-ENV ZIGBIN_DB_PATH=/app/data/zigbin.db
-ENV ZIGBIN_PORT=5882
+RUN mkdir -p /app/data/blobs
+ENV KAWAIIBIN_DB_PATH=/app/data/kawaiibin.db
+ENV KAWAIIBIN_STORAGE_DIR=/app/data/blobs
+ENV KAWAIIBIN_PORT=5882
 
 EXPOSE 5882
 
 # Using "tini" as PID1 ensures that signals work as expected, so e.g. "docker stop" will not hang.
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["/bin/zigbin"]
+CMD ["/bin/kawaiibin"]

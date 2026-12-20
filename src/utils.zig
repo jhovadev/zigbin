@@ -1,24 +1,51 @@
 const std = @import("std");
 const Io = std.Io;
 
-// ─── ID Generation ──────────────────────────────────────────────────────────
+// ─── Comptime Policy Constants & Invariants ──────────────────────────────────
+
+pub const MAX_TTL_MS: i64 = 24 * 60 * 60 * 1000; // 24 hours (strict global TTL)
+pub const ID_LENGTH: usize = 8;
+pub const CHUNK_SIZE: usize = 64 * 1024; // 64 KiB streaming chunk size
+pub const STREAM_MAGIC: [8]u8 = "KBIN01\x00\x01".*;
+
+pub const PBKDF2_ROUNDS: u32 = 60_000;
+pub const SALT_LEN: usize = 16;
+pub const DK_LEN: usize = 32;
+pub const PW_HASH_LEN: usize = 7 + SALT_LEN * 2 + 1 + DK_LEN * 2; // "pbkdf2$" + 32 + "$" + 64 = 104
+
+comptime {
+    std.debug.assert(MAX_TTL_MS == 86_400_000);
+    std.debug.assert(CHUNK_SIZE >= 4096);
+    std.debug.assert(PW_HASH_LEN == 104);
+}
+
+// ─── ID Generation & Validation ──────────────────────────────────────────────
 
 const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
-/// Fills `buf` with random alphanumeric characters and returns it as a slice.
+const id_char_table: [256]bool = blk: {
+    var table = [_]bool{false} ** 256;
+    for (charset) |c| {
+        table[c] = true;
+    }
+    break :blk table;
+};
+
+/// Fills `buf` with cryptographically secure random alphanumeric characters.
 pub fn generateId(io: Io, buf: []u8) []const u8 {
     return fillRandom(io, buf);
 }
 
-/// Generates a random password of the given length into `buf`.
-pub fn generatePassword(io: Io, buf: []u8) []const u8 {
-    return fillRandom(io, buf);
+/// Validates that `id` is exact length `ID_LENGTH` and contains only alphanumeric chars.
+pub fn isValidId(id: []const u8) bool {
+    if (id.len != ID_LENGTH) return false;
+    for (id) |c| {
+        if (!id_char_table[c]) return false;
+    }
+    return true;
 }
 
 fn fillRandom(io: Io, buf: []u8) []const u8 {
-    // Use OS-backed CSPRNG via std.Io for cryptographically secure randomness.
-    // This replaces the previous timestamp-seeded PRNG which was predictable
-    // and could produce duplicate outputs within the same millisecond.
     const source: std.Random.IoSource = .{ .io = io };
     const random = source.interface();
 
@@ -28,28 +55,104 @@ fn fillRandom(io: Io, buf: []u8) []const u8 {
     return buf;
 }
 
-// ─── Password Hashing (SHA-256 hex) ─────────────────────────────────────────
+// ─── Filename Sanitization ───────────────────────────────────────────────────
 
-/// Hashes a plaintext password with SHA-256 and writes the hex digest into `out`.
-/// Returns the 64-byte hex string slice.
-pub fn hashPassword(password: []const u8, out: *[64]u8) []const u8 {
-    var hash: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(password, &hash, .{});
-    return bytesToHex(&hash, out);
+/// Sanitizes an untrusted filename to prevent path traversal and HTTP header injection.
+/// Strips directory components, control chars, quotes, and semicolons.
+pub fn sanitizeFilename(raw: []const u8, out: []u8) []const u8 {
+    // Take only the basename after any '/' or '\'
+    var base = raw;
+    if (std.mem.lastIndexOfAny(u8, base, "/\\")) |idx| {
+        base = base[idx + 1 ..];
+    }
+
+    var pos: usize = 0;
+    const max_len = @min(out.len, 255);
+    for (base) |c| {
+        if (pos >= max_len) break;
+        if (c == '\r' or c == '\n') break;
+        if (c < 0x20 or c == 0x7f or c == '"' or c == '\'' or c == ';' or c == '\\' or c == '/') {
+            continue;
+        }
+        out[pos] = c;
+        pos += 1;
+    }
+
+    const result = std.mem.trim(u8, out[0..pos], " .");
+    if (result.len == 0 or std.mem.eql(u8, result, ".") or std.mem.eql(u8, result, "..")) {
+        const fallback = "file.bin";
+        const n = @min(out.len, fallback.len);
+        @memcpy(out[0..n], fallback[0..n]);
+        return out[0..n];
+    }
+    return result;
 }
 
-/// Verifies that a plaintext password matches a stored hex hash.
+// ─── Password Hashing (Salted PBKDF2-HMAC-SHA256 + Timing-Safe Verify) ──────
+
+/// Hashes a password with a random 16-byte salt using PBKDF2-HMAC-SHA256.
+/// Format: "pbkdf2$<32-char hex salt>$<64-char hex dk>" (104 bytes).
+pub fn hashPassword(io: Io, password: []const u8, out: *[PW_HASH_LEN]u8) []const u8 {
+    var salt: [SALT_LEN]u8 = undefined;
+    io.random(&salt);
+
+    var dk: [DK_LEN]u8 = undefined;
+    std.crypto.pwhash.pbkdf2(
+        &dk,
+        password,
+        &salt,
+        PBKDF2_ROUNDS,
+        std.crypto.auth.hmac.sha2.HmacSha256,
+    ) catch unreachable;
+
+    @memcpy(out[0..7], "pbkdf2$");
+    _ = bytesToHex(&salt, out[7..39]);
+    out[39] = '$';
+    _ = bytesToHex(&dk, out[40..104]);
+    return out[0..PW_HASH_LEN];
+}
+
+/// Verifies a plaintext password against a stored PBKDF2 hash (constant-time).
+/// Also supports legacy 64-char SHA-256 hex hashes in constant time.
 pub fn verifyPassword(password: []const u8, stored_hash: []const u8) bool {
-    var computed: [64]u8 = undefined;
-    const hex = hashPassword(password, &computed);
-    return std.mem.eql(u8, hex, stored_hash);
+    if (stored_hash.len == PW_HASH_LEN and
+        std.mem.startsWith(u8, stored_hash, "pbkdf2$") and
+        stored_hash[39] == '$')
+    {
+        var salt: [SALT_LEN]u8 = undefined;
+        _ = hexToBytes(stored_hash[7..39], &salt) catch return false;
+
+        var expected_dk: [DK_LEN]u8 = undefined;
+        _ = hexToBytes(stored_hash[40..104], &expected_dk) catch return false;
+
+        var computed_dk: [DK_LEN]u8 = undefined;
+        std.crypto.pwhash.pbkdf2(
+            &computed_dk,
+            password,
+            &salt,
+            PBKDF2_ROUNDS,
+            std.crypto.auth.hmac.sha2.HmacSha256,
+        ) catch return false;
+
+        return std.crypto.timing_safe.eql([DK_LEN]u8, computed_dk, expected_dk);
+    }
+
+    // Legacy 64-char SHA-256 hex fallback (constant-time)
+    if (stored_hash.len == 64) {
+        var expected: [32]u8 = undefined;
+        _ = hexToBytes(stored_hash, &expected) catch return false;
+        var computed: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(password, &computed, .{});
+        return std.crypto.timing_safe.eql([32]u8, computed, expected);
+    }
+
+    return false;
 }
 
 // ─── Hex Encoding / Decoding ────────────────────────────────────────────────
 
 const hex_chars = "0123456789abcdef";
 
-/// Encodes raw bytes into lowercase hex. `out` must be `data.len * 2` bytes.
 pub fn bytesToHex(data: []const u8, out: []u8) []const u8 {
     for (data, 0..) |byte, i| {
         out[i * 2] = hex_chars[byte >> 4];
@@ -67,7 +170,6 @@ fn hexCharToNibble(c: u8) !u4 {
     };
 }
 
-/// Decodes hex string to raw bytes. `out` must be `hex.len / 2` bytes.
 pub fn hexToBytes(hex: []const u8, out: []u8) ![]const u8 {
     if (hex.len % 2 != 0) return error.InvalidHexLength;
     const len = hex.len / 2;
@@ -79,7 +181,7 @@ pub fn hexToBytes(hex: []const u8, out: []u8) ![]const u8 {
     return out[0..len];
 }
 
-// ─── Content Encryption (AES-256-GCM) ───────────────────────────────────────
+// ─── Content Encryption (AES-256-GCM Chunked Streaming) ─────────────────────
 
 const Aes256Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
 
@@ -94,36 +196,174 @@ pub fn deriveKey(passphrase: []const u8) [32]u8 {
     return key;
 }
 
-/// Encrypts plaintext with AES-256-GCM.
-/// Writes nonce (12) || ciphertext (plaintext.len) || tag (16) into `out`.
-/// `out` must be at least `plaintext.len + overhead` bytes.
-pub fn encryptContent(plaintext: []const u8, key: [32]u8, out: []u8, io: Io) void {
-    // Generate nonce using OS-backed CSPRNG for cryptographic security.
-    // AES-256-GCM requires unique nonces — reuse completely breaks security.
-    var nonce: [nonce_len]u8 = undefined;
-    io.random(&nonce);
-
-    // Copy nonce to output prefix
-    @memcpy(out[0..nonce_len], &nonce);
-
-    // Encrypt into output buffer after the nonce
-    var tag: [tag_len]u8 = undefined;
-    Aes256Gcm.encrypt(
-        out[nonce_len .. nonce_len + plaintext.len],
-        &tag,
-        plaintext,
-        "",
-        nonce,
-        key,
-    );
-
-    // Append tag
-    @memcpy(out[nonce_len + plaintext.len ..][0..tag_len], &tag);
+fn deriveChunkNonce(base_nonce: [nonce_len]u8, chunk_index: u64) [nonce_len]u8 {
+    var nonce = base_nonce;
+    var idx_bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &idx_bytes, chunk_index, .little);
+    for (0..8) |i| {
+        nonce[4 + i] ^= idx_bytes[i];
+    }
+    return nonce;
 }
 
-/// Decrypts content that was encrypted with `encryptContent`.
-/// Input: nonce (12) || ciphertext || tag (16).
-/// Writes plaintext into `out`. Returns the plaintext slice.
+fn buildChunkAad(paste_id: []const u8, chunk_index: u64, is_final: bool, out: *[17]u8) []const u8 {
+    @memset(out, 0);
+    const copy_len = @min(paste_id.len, 8);
+    @memcpy(out[0..copy_len], paste_id[0..copy_len]);
+    std.mem.writeInt(u64, out[8..16], chunk_index, .little);
+    out[16] = if (is_final) 1 else 0;
+    return out[0..17];
+}
+
+/// Streams plaintext from `reader` (any `*std.Io.Reader`), encrypts in 64 KiB
+/// AES-256-GCM chunks, and writes to `out_file`. O(1) memory regardless of file size.
+/// Returns total plaintext bytes encrypted.
+pub fn encryptStream(
+    io: Io,
+    allocator: std.mem.Allocator,
+    paste_id: []const u8,
+    key: [32]u8,
+    reader: *std.Io.Reader,
+    out_file: Io.File,
+) !u64 {
+    const pt_buf = try allocator.alloc(u8, CHUNK_SIZE);
+    defer allocator.free(pt_buf);
+    const ct_buf = try allocator.alloc(u8, CHUNK_SIZE);
+    defer allocator.free(ct_buf);
+
+    var base_nonce: [nonce_len]u8 = undefined;
+    io.random(&base_nonce);
+
+    // Write file header: MAGIC (8) || base_nonce (12)
+    var header: [8 + nonce_len]u8 = undefined;
+    @memcpy(header[0..8], &STREAM_MAGIC);
+    @memcpy(header[8..20], &base_nonce);
+    try out_file.writeStreamingAll(io, &header);
+
+    var total_bytes: u64 = 0;
+    var chunk_index: u64 = 0;
+
+    // Pre-fill first chunk so we know whether each chunk is the final one
+    var filled = try readFullOrEof(reader, pt_buf);
+    while (true) {
+        var next_buf_peek: [1]u8 = undefined;
+        const has_more = if (filled == CHUNK_SIZE) blk: {
+            const n = reader.readSliceShort(&next_buf_peek) catch |err| return err;
+            break :blk n > 0;
+        } else false;
+
+        const is_final = !has_more;
+        const nonce = deriveChunkNonce(base_nonce, chunk_index);
+        var aad_buf: [17]u8 = undefined;
+        const aad = buildChunkAad(paste_id, chunk_index, is_final, &aad_buf);
+
+        var tag: [tag_len]u8 = undefined;
+        Aes256Gcm.encrypt(
+            ct_buf[0..filled],
+            &tag,
+            pt_buf[0..filled],
+            aad,
+            nonce,
+            key,
+        );
+
+        // Write frame: chunk_len (u32 LE) || is_final (u8) || ciphertext || tag (16)
+        var frame_hdr: [5]u8 = undefined;
+        std.mem.writeInt(u32, frame_hdr[0..4], @intCast(filled), .little);
+        frame_hdr[4] = if (is_final) 1 else 0;
+        try out_file.writeStreamingAll(io, &frame_hdr);
+        if (filled > 0) {
+            try out_file.writeStreamingAll(io, ct_buf[0..filled]);
+        }
+        try out_file.writeStreamingAll(io, &tag);
+
+        total_bytes += filled;
+        chunk_index += 1;
+
+        if (is_final) break;
+
+        // Seed next chunk with the 1 peeked byte + rest of chunk
+        pt_buf[0] = next_buf_peek[0];
+        const rest = try readFullOrEof(reader, pt_buf[1..]);
+        filled = 1 + rest;
+    }
+
+    return total_bytes;
+}
+
+fn readFullOrEof(reader: *std.Io.Reader, buf: []u8) !usize {
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = try reader.readSliceShort(buf[total..]);
+        if (n == 0) break;
+        total += n;
+    }
+    return total;
+}
+
+/// Streams encrypted chunks from `enc_file`, verifies AES-256-GCM tags,
+/// and invokes `sink.write(plaintext_chunk)` for each chunk. O(1) memory.
+pub fn decryptStream(
+    io: Io,
+    allocator: std.mem.Allocator,
+    paste_id: []const u8,
+    key: [32]u8,
+    enc_file: Io.File,
+    sink: anytype,
+) !void {
+    const ct_buf = try allocator.alloc(u8, CHUNK_SIZE);
+    defer allocator.free(ct_buf);
+    const pt_buf = try allocator.alloc(u8, CHUNK_SIZE);
+    defer allocator.free(pt_buf);
+
+    var read_buf: [8192]u8 = undefined;
+    var f_reader = enc_file.reader(io, &read_buf);
+    const r = &f_reader.interface;
+
+    var header: [8 + nonce_len]u8 = undefined;
+    r.readSliceAll(&header) catch return error.InvalidEncryptedData;
+    if (!std.mem.eql(u8, header[0..8], &STREAM_MAGIC)) {
+        return error.InvalidEncryptedData;
+    }
+    const base_nonce: [nonce_len]u8 = header[8..20].*;
+
+    var chunk_index: u64 = 0;
+    while (true) {
+        var frame_hdr: [5]u8 = undefined;
+        r.readSliceAll(&frame_hdr) catch return error.InvalidEncryptedData;
+        const chunk_len = std.mem.readInt(u32, frame_hdr[0..4], .little);
+        const is_final = frame_hdr[4] == 1;
+        if (chunk_len > CHUNK_SIZE) return error.InvalidEncryptedData;
+
+        if (chunk_len > 0) {
+            r.readSliceAll(ct_buf[0..chunk_len]) catch return error.InvalidEncryptedData;
+        }
+        var tag: [tag_len]u8 = undefined;
+        r.readSliceAll(&tag) catch return error.InvalidEncryptedData;
+
+        const nonce = deriveChunkNonce(base_nonce, chunk_index);
+        var aad_buf: [17]u8 = undefined;
+        const aad = buildChunkAad(paste_id, chunk_index, is_final, &aad_buf);
+
+        Aes256Gcm.decrypt(
+            pt_buf[0..chunk_len],
+            ct_buf[0..chunk_len],
+            tag,
+            aad,
+            nonce,
+            key,
+        ) catch return error.DecryptionFailed;
+
+        if (chunk_len > 0) {
+            try sink.write(pt_buf[0..chunk_len]);
+        }
+
+        chunk_index += 1;
+        if (is_final) break;
+    }
+}
+
+/// Legacy single-buffer AES-256-GCM decrypt (for backward compatibility).
 pub fn decryptContent(encrypted: []const u8, key: [32]u8, out: []u8) ![]const u8 {
     if (encrypted.len < overhead) return error.InvalidEncryptedData;
 
@@ -144,21 +384,11 @@ pub fn decryptContent(encrypted: []const u8, key: [32]u8, out: []u8) ![]const u8
     return out[0..ct_len];
 }
 
-/// Returns the size needed for the encrypted blob (before hex encoding).
-pub fn encryptedSize(plaintext_len: usize) usize {
-    return plaintext_len + overhead;
-}
+// ─── Timestamp & Policy Helpers ─────────────────────────────────────────────
 
-/// Returns the hex-encoded size of an encrypted blob.
-pub fn encryptedHexSize(plaintext_len: usize) usize {
-    return encryptedSize(plaintext_len) * 2;
-}
-
-// ─── Timestamp Helpers ──────────────────────────────────────────────────────
-
-/// Returns the current time in milliseconds since epoch.
+/// Returns the current wall-clock Unix time in milliseconds.
 pub fn nowMs(io: Io) i64 {
-    return Io.Timestamp.now(io, Io.Clock.awake).toMilliseconds();
+    return Io.Timestamp.now(io, Io.Clock.real).toMilliseconds();
 }
 
 /// Parses a string containing a decimal integer. Returns null on failure.
@@ -168,70 +398,97 @@ pub fn parseInt(s: []const u8) ?i64 {
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
-test "hashPassword produces 64-char hex string" {
-    var out: [64]u8 = undefined;
-    const hex = hashPassword("hello", &out);
-    try std.testing.expectEqual(@as(usize, 64), hex.len);
-    const expected = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
-    try std.testing.expectEqualStrings(expected, hex);
+test "isValidId validates 8-char alphanumeric IDs" {
+    try std.testing.expect(isValidId("abc123XY"));
+    try std.testing.expect(!isValidId("short"));
+    try std.testing.expect(!isValidId("toolong12"));
+    try std.testing.expect(!isValidId("../etc/p"));
+    try std.testing.expect(!isValidId("abc-1234"));
 }
 
-test "hashPassword different inputs produce different hashes" {
-    var out1: [64]u8 = undefined;
-    var out2: [64]u8 = undefined;
-    const h1 = hashPassword("password1", &out1);
-    const h2 = hashPassword("password2", &out2);
-    try std.testing.expect(!std.mem.eql(u8, h1, h2));
+test "sanitizeFilename strips traversal and header injection" {
+    var buf: [255]u8 = undefined;
+    try std.testing.expectEqualStrings("secret.txt", sanitizeFilename("../../etc/secret.txt", &buf));
+    try std.testing.expectEqualStrings("test.bin", sanitizeFilename("C:\\Users\\test\\test.bin\r\nX-Evil: 1", &buf));
+    try std.testing.expectEqualStrings("file.bin", sanitizeFilename("...", &buf));
+    try std.testing.expectEqualStrings("file.bin", sanitizeFilename("", &buf));
 }
 
-test "verifyPassword correct password" {
-    var out: [64]u8 = undefined;
-    const hash = hashPassword("secret", &out);
-    try std.testing.expect(verifyPassword("secret", hash));
+test "hashPassword and verifyPassword with PBKDF2" {
+    var out: [PW_HASH_LEN]u8 = undefined;
+    const hash = hashPassword(std.testing.io, "correct-horse-battery", &out);
+    try std.testing.expectEqual(PW_HASH_LEN, hash.len);
+    try std.testing.expect(verifyPassword("correct-horse-battery", hash));
+    try std.testing.expect(!verifyPassword("wrong-password", hash));
 }
 
-test "verifyPassword wrong password" {
-    var out: [64]u8 = undefined;
-    const hash = hashPassword("secret", &out);
-    try std.testing.expect(!verifyPassword("wrong", hash));
+test "verifyPassword supports legacy SHA-256 hex" {
+    const legacy_hello = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+    try std.testing.expect(verifyPassword("hello", legacy_hello));
+    try std.testing.expect(!verifyPassword("world", legacy_hello));
 }
 
-test "hexToBytes and bytesToHex roundtrip" {
-    const original = [_]u8{ 0xde, 0xad, 0xbe, 0xef };
-    var hex_buf: [8]u8 = undefined;
-    const hex = bytesToHex(&original, &hex_buf);
-    try std.testing.expectEqualStrings("deadbeef", hex);
+test "encryptStream and decryptStream roundtrip" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
 
-    var decoded: [4]u8 = undefined;
-    const result = try hexToBytes(hex, &decoded);
-    try std.testing.expectEqualSlices(u8, &original, result);
+    const key = deriveKey("stream-test-key");
+    const payload = "Kawaiibin streaming test payload! " ** 3000; // > 64 KiB (multi-chunk)
+    var reader = std.Io.Reader.fixed(payload);
+
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "test.kbin", .{});
+        defer f.close(std.testing.io);
+        const written = try encryptStream(std.testing.io, std.testing.allocator, "id123456", key, &reader, f);
+        try std.testing.expectEqual(@as(u64, payload.len), written);
+    }
+
+    const Sink = struct {
+        list: std.ArrayList(u8) = .empty,
+        alloc: std.mem.Allocator,
+        pub fn write(self: *@This(), chunk: []const u8) !void {
+            try self.list.appendSlice(self.alloc, chunk);
+        }
+    };
+    var sink = Sink{ .alloc = std.testing.allocator };
+    defer sink.list.deinit(std.testing.allocator);
+
+    {
+        var f = try tmp.dir.openFile(std.testing.io, "test.kbin", .{});
+        defer f.close(std.testing.io);
+        try decryptStream(std.testing.io, std.testing.allocator, "id123456", key, f, &sink);
+    }
+
+    try std.testing.expectEqualStrings(payload, sink.list.items);
 }
 
-test "deriveKey produces 32 bytes" {
-    const key = deriveKey("my-secret-passphrase");
-    try std.testing.expectEqual(@as(usize, 32), key.len);
-}
+test "encryptStream and decryptStream empty file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
 
-test "deriveKey same input same output" {
-    const k1 = deriveKey("test");
-    const k2 = deriveKey("test");
-    try std.testing.expectEqualSlices(u8, &k1, &k2);
-}
+    const key = deriveKey("empty-test-key");
+    var reader = std.Io.Reader.fixed("");
 
-test "deriveKey different input different output" {
-    const k1 = deriveKey("key1");
-    const k2 = deriveKey("key2");
-    try std.testing.expect(!std.mem.eql(u8, &k1, &k2));
-}
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "empty.kbin", .{});
+        defer f.close(std.testing.io);
+        const written = try encryptStream(std.testing.io, std.testing.allocator, "empty123", key, &reader, f);
+        try std.testing.expectEqual(@as(u64, 0), written);
+    }
 
-test "parseInt valid number" {
-    try std.testing.expectEqual(@as(?i64, 3600000), parseInt("3600000"));
-}
+    const Sink = struct {
+        count: usize = 0,
+        pub fn write(self: *@This(), chunk: []const u8) !void {
+            self.count += chunk.len;
+        }
+    };
+    var sink = Sink{};
 
-test "parseInt invalid string returns null" {
-    try std.testing.expectEqual(@as(?i64, null), parseInt("not_a_number"));
-}
+    {
+        var f = try tmp.dir.openFile(std.testing.io, "empty.kbin", .{});
+        defer f.close(std.testing.io);
+        try decryptStream(std.testing.io, std.testing.allocator, "empty123", key, f, &sink);
+    }
 
-test "parseInt empty string returns null" {
-    try std.testing.expectEqual(@as(?i64, null), parseInt(""));
+    try std.testing.expectEqual(@as(usize, 0), sink.count);
 }

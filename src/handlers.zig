@@ -1,20 +1,29 @@
 const std = @import("std");
 const httpz = @import("httpz");
-const zigbin = @import("zigbin");
+const kawaiibin = @import("kawaiibin");
 
-const App = zigbin.App;
-const Paste = zigbin.Paste;
-const utils = zigbin.utils;
-const RateLimiter = zigbin.RateLimiter;
+const App = kawaiibin.App;
+const Paste = kawaiibin.Paste;
+const utils = kawaiibin.utils;
+
+// ─── Security Headers Helper ────────────────────────────────────────────────
+
+fn addSecurityHeaders(res: *httpz.Response) void {
+    res.header("X-Content-Type-Options", "nosniff");
+    res.header("X-Frame-Options", "DENY");
+    res.header("Referrer-Policy", "no-referrer");
+}
 
 // ─── HTTP Handlers (Controller Layer) ───────────────────────────────────────
 
 /// GET / — Health check
 pub fn handleIndex(_: *App, _: *httpz.Request, res: *httpz.Response) !void {
+    addSecurityHeaders(res);
     res.status = 200;
     try res.json(.{
         .status = "ok",
-        .message = "welcome to zigbin",
+        .service = "kawaiibin",
+        .ttl_hours = 24,
         .endpoints = .{
             .create = "POST /p",
             .get = "GET /p/:id",
@@ -22,18 +31,16 @@ pub fn handleIndex(_: *App, _: *httpz.Request, res: *httpz.Response) !void {
     }, .{});
 }
 
-/// POST /p — Create a new paste
+/// POST /p — Create a new paste or file (streaming, any size, 24h TTL)
 ///
 /// Headers (all optional):
 ///   X-Filename:      original filename (for file uploads)
-///   X-Password:      password to protect the paste
-///   X-Expires-In:    expiration duration in milliseconds from now
-///   X-Available-At:  unix timestamp (ms) from which the paste is accessible
-///
-/// Body: raw paste content (text or file contents)
-///
-/// Rate limited per IP address. Returns 429 Too Many Requests when exceeded.
+///   X-Password:      password to protect the paste/file
+///   X-Delay-Ms:      availability delay in ms (must be >= 0 and < 24h)
+///   X-Available-At:  unix timestamp (ms) from which the item is accessible (< 24h from now)
 pub fn handleCreatePaste(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    addSecurityHeaders(res);
+
     // ── Rate Limiting ──
     const client_ip = getClientIp(app, req);
     const now = utils.nowMs(app.io);
@@ -47,39 +54,58 @@ pub fn handleCreatePaste(app: *App, req: *httpz.Request, res: *httpz.Response) !
         return;
     }
 
-    const body = req.body() orelse {
+    if (req.body_len == 0 and req.unread_body == 0) {
         res.status = 400;
         try res.json(.{ .status = "error", .message = "missing content" }, .{});
         return;
-    };
+    }
 
-    // Parse optional metadata headers
     const filename = req.header("x-filename");
     const password = req.header("x-password");
 
-    const expires_in_ms: ?i64 = if (req.header("x-expires-in")) |val|
-        utils.parseInt(val)
+    const delay_ms: ?i64 = if (req.header("x-delay-ms")) |val|
+        utils.parseInt(val) orelse {
+            res.status = 400;
+            try res.json(.{ .status = "error", .message = "invalid X-Delay-Ms header" }, .{});
+            return;
+        }
     else
         null;
 
     const available_at: ?i64 = if (req.header("x-available-at")) |val|
-        utils.parseInt(val)
+        utils.parseInt(val) orelse {
+            res.status = 400;
+            try res.json(.{ .status = "error", .message = "invalid X-Available-At header" }, .{});
+            return;
+        }
     else
         null;
 
-    var id_buf: [8]u8 = undefined;
-    const paste = try app.createPaste(.{
-        .content = body,
+    var req_reader = try req.reader(60_000);
+    var id_buf: [utils.ID_LENGTH]u8 = undefined;
+
+    const paste = app.createFromReader(.{
         .filename = filename,
         .password = password,
-        .expires_in_ms = expires_in_ms,
+        .delay_ms = delay_ms,
         .available_at = available_at,
-    }, &id_buf, res.arena);
+    }, &req_reader.interface, &id_buf, res.arena) catch |err| switch (err) {
+        error.InvalidDelay => {
+            res.status = 400;
+            try res.json(.{
+                .status = "error",
+                .message = "delay must be below 24 hours",
+            }, .{});
+            return;
+        },
+        else => return err,
+    };
 
     res.status = 201;
     try res.json(.{
         .id = paste.id,
         .filename = paste.filename,
+        .size_bytes = paste.size_bytes,
         .protected = paste.isProtected(),
         .encrypted = paste.encrypted,
         .created_at = paste.created_at,
@@ -89,17 +115,20 @@ pub fn handleCreatePaste(app: *App, req: *httpz.Request, res: *httpz.Response) !
     }, .{});
 }
 
-/// GET /p/:id — Retrieve a paste
-///
-/// If password-protected, send the password via:
-///   Header: X-Password: <password>
-///   or query: ?pw=<password>
+/// GET /p/:id — Retrieve a paste or file (streaming)
 pub fn handleGetPaste(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    addSecurityHeaders(res);
+
     const id = req.param("id").?;
+    if (!utils.isValidId(id)) {
+        res.status = 404;
+        try res.json(.{ .status = "error", .message = "not found" }, .{});
+        return;
+    }
 
     var row = try app.getPaste(id) orelse {
         res.status = 404;
-        try res.json(.{ .status = "error", .message = "paste not found" }, .{});
+        try res.json(.{ .status = "error", .message = "not found" }, .{});
         return;
     };
     defer row.deinit();
@@ -107,10 +136,11 @@ pub fn handleGetPaste(app: *App, req: *httpz.Request, res: *httpz.Response) !voi
     const paste = Paste.fromRow(&row);
     const now = utils.nowMs(app.io);
 
-    // Check expiration
+    // Check expiration & purge immediately if expired
     if (paste.isExpired(now)) {
+        app.deletePaste(id, res.arena);
         res.status = 410;
-        try res.json(.{ .status = "error", .message = "paste has expired" }, .{});
+        try res.json(.{ .status = "error", .message = "expired and deleted" }, .{});
         return;
     }
 
@@ -119,7 +149,7 @@ pub fn handleGetPaste(app: *App, req: *httpz.Request, res: *httpz.Response) !voi
         res.status = 425;
         try res.json(.{
             .status = "error",
-            .message = "paste is not yet available",
+            .message = "not yet available",
             .available_at = paste.available_at,
         }, .{});
         return;
@@ -142,61 +172,74 @@ pub fn handleGetPaste(app: *App, req: *httpz.Request, res: *httpz.Response) !voi
             res.status = 401;
             try res.json(.{
                 .status = "error",
-                .message = "this paste is password-protected",
-                .hint = "send password via X-Password header or ?pw= query param",
+                .message = "password required",
             }, .{});
             return;
         }
     }
 
-    // Decrypt content if encrypted
-    const content = app.decryptPasteContent(paste, res.arena) catch |err| {
-        res.status = 500;
-        try res.json(.{
-            .status = "error",
-            .message = "failed to decrypt paste content",
-            .error_code = @errorName(err),
-        }, .{});
-        return;
-    };
+    // Metadata headers
+    const size_str = try std.fmt.allocPrint(res.arena, "{d}", .{paste.size_bytes});
+    res.header("X-File-Size", size_str);
+    const created_str = try std.fmt.allocPrint(res.arena, "{d}", .{paste.created_at});
+    res.header("X-Created-At", created_str);
+    if (paste.expires_at) |exp| {
+        const exp_str = try std.fmt.allocPrint(res.arena, "{d}", .{exp});
+        res.header("X-Expires-At", exp_str);
+    }
 
-    // Success — return paste content as plain text
-    res.body = content;
-    res.status = 200;
-    res.content_type = .TEXT;
-
-    // Set filename header if present (for file uploads)
     if (paste.filename) |fname| {
         const fname_dup = try res.arena.dupe(u8, fname);
         res.header("X-Filename", fname_dup);
+        const disp = try std.fmt.allocPrint(res.arena, "attachment; filename=\"{s}\"", .{fname_dup});
+        res.header("Content-Disposition", disp);
+        res.content_type = .BINARY;
+    } else {
+        res.content_type = .TEXT;
     }
+
+    res.status = 200;
+
+    if (paste.size_bytes == 0 and paste.is_file) {
+        res.body = "";
+        return;
+    }
+
+    const ChunkSink = struct {
+        response: *httpz.Response,
+        pub fn write(self: *@This(), chunk: []const u8) !void {
+            try self.response.chunk(chunk);
+        }
+    };
+    var sink = ChunkSink{ .response = res };
+
+    app.streamPasteContent(id, paste, res.arena, &sink) catch |err| {
+        if (!res.chunked) {
+            res.status = 500;
+            try res.json(.{
+                .status = "error",
+                .message = "failed to decrypt content",
+                .error_code = @errorName(err),
+            }, .{});
+        }
+        return;
+    };
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
-/// Extracts the client IP address. When `trust_forwarded_for` is enabled,
-/// checks the `X-Forwarded-For` header first (useful behind reverse proxies).
-/// Falls back to the direct peer address from the socket.
 fn getClientIp(app: *App, req: *httpz.Request) []const u8 {
-    // If we trust the X-Forwarded-For header (reverse proxy scenario)
     if (app.config.trust_forwarded_for) {
         if (req.header("x-forwarded-for")) |xff| {
-            // X-Forwarded-For may contain: "client, proxy1, proxy2"
-            // The first IP is the original client
             if (std.mem.indexOfScalar(u8, xff, ',')) |comma| {
                 return std.mem.trim(u8, xff[0..comma], " ");
             }
             return std.mem.trim(u8, xff, " ");
         }
     }
-
-    // Fall back to peer address from the socket
     return formatAddress(req.address);
 }
 
-/// Formats an IpAddress into a stable string for use as a rate limiter key.
-/// Uses a thread-local buffer since the IP only needs to live for the duration
-/// of the rate limiter lookup (which copies/dupes the key internally).
 fn formatAddress(addr: std.Io.net.IpAddress) []const u8 {
     const S = struct {
         threadlocal var buf: [64]u8 = undefined;
@@ -207,7 +250,6 @@ fn formatAddress(addr: std.Io.net.IpAddress) []const u8 {
             ip4.bytes[0], ip4.bytes[1], ip4.bytes[2], ip4.bytes[3],
         }) catch "unknown",
         .ip6 => |ip6| blk: {
-            // Simple hex representation of IPv6 for hashing purposes
             var pos: usize = 0;
             for (ip6.bytes, 0..) |byte, i| {
                 const hex = "0123456789abcdef";
