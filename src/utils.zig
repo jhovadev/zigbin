@@ -217,6 +217,63 @@ fn buildChunkAad(paste_id: []const u8, chunk_index: u64, is_final: bool, out: *[
     return out[0..17];
 }
 
+/// Writes the `.kbin` stream header (`STREAM_MAGIC || base_nonce`) at offset 0.
+pub fn writeStreamHeader(io: Io, out_file: Io.File) ![nonce_len]u8 {
+    var base_nonce: [nonce_len]u8 = undefined;
+    io.random(&base_nonce);
+
+    var header: [8 + nonce_len]u8 = undefined;
+    @memcpy(header[0..8], &STREAM_MAGIC);
+    @memcpy(header[8..20], &base_nonce);
+    try out_file.writePositionalAll(io, &header, 0);
+    return base_nonce;
+}
+
+/// Encrypts a single chunk and writes its frame at `offset`, returning the next offset.
+pub fn writeEncryptedChunkAt(
+    io: Io,
+    paste_id: []const u8,
+    key: [32]u8,
+    base_nonce: [nonce_len]u8,
+    chunk_index: u64,
+    is_final: bool,
+    plaintext: []const u8,
+    ct_buf: []u8,
+    out_file: Io.File,
+    offset: u64,
+) !u64 {
+    if (plaintext.len > CHUNK_SIZE or ct_buf.len < plaintext.len) return error.ChunkTooLarge;
+
+    const nonce = deriveChunkNonce(base_nonce, chunk_index);
+    var aad_buf: [17]u8 = undefined;
+    const aad = buildChunkAad(paste_id, chunk_index, is_final, &aad_buf);
+
+    var tag: [tag_len]u8 = undefined;
+    Aes256Gcm.encrypt(
+        ct_buf[0..plaintext.len],
+        &tag,
+        plaintext,
+        aad,
+        nonce,
+        key,
+    );
+
+    var frame_hdr: [5]u8 = undefined;
+    std.mem.writeInt(u32, frame_hdr[0..4], @intCast(plaintext.len), .little);
+    frame_hdr[4] = if (is_final) 1 else 0;
+
+    var pos = offset;
+    try out_file.writePositionalAll(io, &frame_hdr, pos);
+    pos += frame_hdr.len;
+    if (plaintext.len > 0) {
+        try out_file.writePositionalAll(io, ct_buf[0..plaintext.len], pos);
+        pos += plaintext.len;
+    }
+    try out_file.writePositionalAll(io, &tag, pos);
+    pos += tag.len;
+    return pos;
+}
+
 /// Streams plaintext from `reader` (any `*std.Io.Reader`), encrypts in 64 KiB
 /// AES-256-GCM chunks, and writes to `out_file`. O(1) memory regardless of file size.
 /// Returns total plaintext bytes encrypted.
@@ -233,14 +290,8 @@ pub fn encryptStream(
     const ct_buf = try allocator.alloc(u8, CHUNK_SIZE);
     defer allocator.free(ct_buf);
 
-    var base_nonce: [nonce_len]u8 = undefined;
-    io.random(&base_nonce);
-
-    // Write file header: MAGIC (8) || base_nonce (12)
-    var header: [8 + nonce_len]u8 = undefined;
-    @memcpy(header[0..8], &STREAM_MAGIC);
-    @memcpy(header[8..20], &base_nonce);
-    try out_file.writeStreamingAll(io, &header);
+    const base_nonce = try writeStreamHeader(io, out_file);
+    var file_offset: u64 = 8 + nonce_len;
 
     var total_bytes: u64 = 0;
     var chunk_index: u64 = 0;
@@ -255,29 +306,18 @@ pub fn encryptStream(
         } else false;
 
         const is_final = !has_more;
-        const nonce = deriveChunkNonce(base_nonce, chunk_index);
-        var aad_buf: [17]u8 = undefined;
-        const aad = buildChunkAad(paste_id, chunk_index, is_final, &aad_buf);
-
-        var tag: [tag_len]u8 = undefined;
-        Aes256Gcm.encrypt(
-            ct_buf[0..filled],
-            &tag,
-            pt_buf[0..filled],
-            aad,
-            nonce,
+        file_offset = try writeEncryptedChunkAt(
+            io,
+            paste_id,
             key,
+            base_nonce,
+            chunk_index,
+            is_final,
+            pt_buf[0..filled],
+            ct_buf,
+            out_file,
+            file_offset,
         );
-
-        // Write frame: chunk_len (u32 LE) || is_final (u8) || ciphertext || tag (16)
-        var frame_hdr: [5]u8 = undefined;
-        std.mem.writeInt(u32, frame_hdr[0..4], @intCast(filled), .little);
-        frame_hdr[4] = if (is_final) 1 else 0;
-        try out_file.writeStreamingAll(io, &frame_hdr);
-        if (filled > 0) {
-            try out_file.writeStreamingAll(io, ct_buf[0..filled]);
-        }
-        try out_file.writeStreamingAll(io, &tag);
 
         total_bytes += filled;
         chunk_index += 1;

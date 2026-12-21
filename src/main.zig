@@ -51,7 +51,7 @@ pub fn main(init: std.process.Init) !void {
     const cors = try server.middleware(httpz.middleware.Cors, .{
         .origin = config.cors_origin orelse "*",
         .methods = "GET,POST,OPTIONS",
-        .headers = "Content-Type,X-Filename,X-Password,X-Delay-Ms,X-Available-At",
+        .headers = "Content-Type,X-Filename,X-Password,X-Delay-Ms,X-Available-At,X-Chunk-Index,X-Is-Final",
     });
 
     var router = try server.router(.{
@@ -60,6 +60,8 @@ pub fn main(init: std.process.Init) !void {
     router.get("/", handlers.handleIndex, .{});
     router.head("/", handlers.handleIndex, .{});
     router.post("/p", handlers.handleCreatePaste, .{});
+    router.post("/p/upload/init", handlers.handleUploadInit, .{});
+    router.post("/p/upload/:id/chunk", handlers.handleUploadChunk, .{});
     router.get("/p/:id", handlers.handleGetPaste, .{});
 
     std.debug.print(

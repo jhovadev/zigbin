@@ -121,6 +121,119 @@ pub fn handleCreatePaste(app: *App, req: *httpz.Request, res: *httpz.Response) !
     }, .{});
 }
 
+/// POST /p/upload/init — Initialize a chunked upload session
+pub fn handleUploadInit(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    addSecurityHeaders(res);
+
+    const client_ip = getClientIp(app, req);
+    const now = utils.nowMs(app.io);
+    if (!app.rate_limiter.check(client_ip, now)) {
+        res.status = 429;
+        try res.json(.{ .status = "error", .message = "too many requests — please try again later" }, .{});
+        return;
+    }
+
+    const filename = req.header("x-filename");
+    const password = req.header("x-password");
+
+    const delay_ms: ?i64 = if (req.header("x-delay-ms")) |val|
+        utils.parseInt(val) orelse {
+            res.status = 400;
+            try res.json(.{ .status = "error", .message = "invalid X-Delay-Ms header" }, .{});
+            return;
+        }
+    else
+        null;
+
+    const id = app.initUpload(.{
+        .filename = filename,
+        .password = password,
+        .delay_ms = delay_ms,
+    }) catch |err| switch (err) {
+        error.InvalidDelay => {
+            res.status = 400;
+            try res.json(.{ .status = "error", .message = "delay must be below 24 hours" }, .{});
+            return;
+        },
+        error.TooManyPendingUploads => {
+            res.status = 503;
+            try res.json(.{ .status = "error", .message = "server busy, try again" }, .{});
+            return;
+        },
+        else => return err,
+    };
+
+    res.status = 200;
+    try res.json(.{
+        .status = "ready",
+        .id = id,
+        .chunk_size = 400 * 1024,
+    }, .{});
+}
+
+/// POST /p/upload/:id/chunk — Append a chunk to an active upload session
+pub fn handleUploadChunk(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    addSecurityHeaders(res);
+
+    const id = req.param("id").?;
+    if (!utils.isValidId(id)) {
+        res.status = 404;
+        try res.json(.{ .status = "error", .message = "upload session not found" }, .{});
+        return;
+    }
+
+    const chunk_idx_str = req.header("x-chunk-index") orelse {
+        res.status = 400;
+        try res.json(.{ .status = "error", .message = "missing X-Chunk-Index" }, .{});
+        return;
+    };
+    const chunk_index = std.fmt.parseInt(u64, chunk_idx_str, 10) catch {
+        res.status = 400;
+        try res.json(.{ .status = "error", .message = "invalid X-Chunk-Index" }, .{});
+        return;
+    };
+
+    const is_final = if (req.header("x-is-final")) |v| std.mem.eql(u8, v, "1") else false;
+    const body = req.body() orelse "";
+
+    const maybe_paste = app.appendUploadChunk(id, chunk_index, is_final, body, res.arena) catch |err| switch (err) {
+        error.UploadNotFound => {
+            res.status = 404;
+            try res.json(.{ .status = "error", .message = "upload session not found" }, .{});
+            return;
+        },
+        error.InvalidChunkOrder => {
+            res.status = 409;
+            try res.json(.{ .status = "error", .message = "invalid chunk order" }, .{});
+            return;
+        },
+        error.PayloadTooLarge => {
+            res.status = 413;
+            try res.json(.{ .status = "error", .message = "payload exceeds 5 GB limit" }, .{});
+            return;
+        },
+        else => return err,
+    };
+
+    if (maybe_paste) |paste| {
+        res.status = 201;
+        try res.json(.{
+            .id = paste.id,
+            .filename = paste.filename,
+            .size_bytes = paste.size_bytes,
+            .protected = paste.isProtected(),
+            .encrypted = paste.encrypted,
+            .created_at = paste.created_at,
+            .available_at = paste.available_at,
+            .expires_at = paste.expires_at,
+            .status = "created",
+        }, .{});
+    } else {
+        res.status = 200;
+        try res.json(.{ .status = "ok", .chunk_index = chunk_index }, .{});
+    }
+}
+
 /// GET /p/:id — Retrieve a paste or file (streaming)
 pub fn handleGetPaste(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     addSecurityHeaders(res);

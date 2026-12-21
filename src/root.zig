@@ -100,12 +100,28 @@ pub const Config = struct {
 
 // ─── Application Service ────────────────────────────────────────────────────
 
+pub const PendingUpload = struct {
+    id: []u8,
+    base_nonce: [utils.nonce_len]u8,
+    file_offset: u64,
+    next_frame_index: u64,
+    next_client_chunk: u64,
+    total_bytes: u64,
+    filename: ?[]u8,
+    password_hash: ?[utils.PW_HASH_LEN]u8,
+    created_at: i64,
+    available_at: ?i64,
+    expires_at: i64,
+};
+
 pub const App = struct {
     io: Io,
     repo: PasteRepository,
     config: Config,
     rate_limiter: RateLimiter,
     allocator: std.mem.Allocator,
+    uploads_mutex: Io.Mutex = .init,
+    pending_uploads: std.StringHashMap(PendingUpload),
 
     pub fn init(io: Io, config: Config, allocator: std.mem.Allocator) !App {
         // Ensure blob storage directory exists
@@ -123,10 +139,17 @@ pub const App = struct {
                 config.rate_limit_window_ms,
             ),
             .allocator = allocator,
+            .pending_uploads = std.StringHashMap(PendingUpload).init(allocator),
         };
     }
 
     pub fn deinit(self: *App) void {
+        var it = self.pending_uploads.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.value_ptr.id);
+            if (entry.value_ptr.filename) |f| self.allocator.free(f);
+        }
+        self.pending_uploads.deinit();
         self.rate_limiter.deinit();
         self.repo.deinit();
     }
@@ -216,6 +239,154 @@ pub const App = struct {
             .created_at = now,
             .available_at = ts.available_at,
             .expires_at = ts.expires_at,
+        };
+
+        try self.repo.insert(paste);
+        return paste;
+    }
+
+    /// Initializes a chunked upload session (used when uploading through proxies with small body caps).
+    pub fn initUpload(self: *App, opts: CreateStreamOptions) ![]const u8 {
+        const now = utils.nowMs(self.io);
+        const ts = try resolveTimestamps(now, opts.delay_ms, opts.available_at);
+
+        var id_buf: [utils.ID_LENGTH]u8 = undefined;
+        const id_slice = utils.generateId(self.io, &id_buf);
+        const id_owned = try self.allocator.dupe(u8, id_slice);
+        errdefer self.allocator.free(id_owned);
+
+        var fname_buf: [255]u8 = undefined;
+        const fname_owned: ?[]u8 = if (opts.filename) |f|
+            (if (f.len > 0) try self.allocator.dupe(u8, utils.sanitizeFilename(f, &fname_buf)) else null)
+        else
+            null;
+        errdefer if (fname_owned) |f| self.allocator.free(f);
+
+        var pw_hash: ?[utils.PW_HASH_LEN]u8 = null;
+        if (opts.password) |pw| {
+            if (pw.len > 0) {
+                var buf: [utils.PW_HASH_LEN]u8 = undefined;
+                _ = utils.hashPassword(self.io, pw, &buf);
+                pw_hash = buf;
+            }
+        }
+
+        const blob_path = try self.blobPathAlloc(self.allocator, id_owned);
+        defer self.allocator.free(blob_path);
+        var file = try Io.Dir.cwd().createFile(self.io, blob_path, .{});
+        errdefer {
+            file.close(self.io);
+            Io.Dir.cwd().deleteFile(self.io, blob_path) catch {};
+        }
+
+        const base_nonce = try utils.writeStreamHeader(self.io, file);
+        file.close(self.io);
+
+        self.uploads_mutex.lockUncancelable(self.io);
+        defer self.uploads_mutex.unlock(self.io);
+
+        if (self.pending_uploads.count() >= 1000) return error.TooManyPendingUploads;
+
+        try self.pending_uploads.put(id_owned, .{
+            .id = id_owned,
+            .base_nonce = base_nonce,
+            .file_offset = 8 + utils.nonce_len,
+            .next_frame_index = 0,
+            .next_client_chunk = 0,
+            .total_bytes = 0,
+            .filename = fname_owned,
+            .password_hash = pw_hash,
+            .created_at = now,
+            .available_at = ts.available_at,
+            .expires_at = ts.expires_at,
+        });
+
+        return id_owned;
+    }
+
+    /// Appends a single chunk (up to 64 KiB) or splits a larger chunk (e.g. 400 KiB)
+    /// into 64 KiB AEAD frames. When `is_final` is true, finalizes the paste in SQLite.
+    pub fn appendUploadChunk(
+        self: *App,
+        id: []const u8,
+        chunk_index: u64,
+        is_final: bool,
+        data: []const u8,
+        arena: std.mem.Allocator,
+    ) !?Paste {
+        self.uploads_mutex.lockUncancelable(self.io);
+        defer self.uploads_mutex.unlock(self.io);
+
+        const session = self.pending_uploads.getPtr(id) orelse return error.UploadNotFound;
+        if (chunk_index != session.next_client_chunk) return error.InvalidChunkOrder;
+        if (session.total_bytes + data.len > utils.MAX_FILE_SIZE) return error.PayloadTooLarge;
+
+        const blob_path = try self.blobPathAlloc(arena, id);
+        var file = try Io.Dir.cwd().openFile(self.io, blob_path, .{ .mode = .read_write });
+        defer file.close(self.io);
+
+        const ct_buf = try arena.alloc(u8, utils.CHUNK_SIZE);
+        var pos: usize = 0;
+
+        // Handle 0-byte final chunk
+        if (data.len == 0) {
+            session.file_offset = try utils.writeEncryptedChunkAt(
+                self.io,
+                id,
+                self.config.encryption_key,
+                session.base_nonce,
+                session.next_frame_index,
+                is_final,
+                &.{},
+                ct_buf,
+                file,
+                session.file_offset,
+            );
+            session.next_frame_index += 1;
+        } else {
+            while (pos < data.len) {
+                const end = @min(pos + utils.CHUNK_SIZE, data.len);
+                const slice = data[pos..end];
+                const frame_is_final = is_final and (end == data.len);
+
+                session.file_offset = try utils.writeEncryptedChunkAt(
+                    self.io,
+                    id,
+                    self.config.encryption_key,
+                    session.base_nonce,
+                    session.next_frame_index,
+                    frame_is_final,
+                    slice,
+                    ct_buf,
+                    file,
+                    session.file_offset,
+                );
+                session.next_frame_index += 1;
+                session.total_bytes += slice.len;
+                pos = end;
+            }
+        }
+        session.next_client_chunk += 1;
+
+        if (!is_final) return null;
+
+        const removed = self.pending_uploads.fetchRemove(id).?.value;
+        defer {
+            self.allocator.free(removed.id);
+            if (removed.filename) |f| self.allocator.free(f);
+        }
+
+        const paste: Paste = .{
+            .id = try arena.dupe(u8, removed.id),
+            .content = "",
+            .filename = if (removed.filename) |f| try arena.dupe(u8, f) else null,
+            .password_hash = if (removed.password_hash) |*h| try arena.dupe(u8, h) else null,
+            .encrypted = true,
+            .is_file = true,
+            .size_bytes = removed.total_bytes,
+            .created_at = removed.created_at,
+            .available_at = removed.available_at,
+            .expires_at = removed.expires_at,
         };
 
         try self.repo.insert(paste);
@@ -348,4 +519,51 @@ test "App: createFromReader and streamPasteContent roundtrip" {
     var sink = Sink{ .alloc = arena };
     try app.streamPasteContent(paste.id, fetched, arena, &sink);
     try std.testing.expectEqualStrings(payload, sink.buf.items);
+}
+
+test "App: chunked upload initUpload + appendUploadChunk + streamPasteContent roundtrip" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/blobs_chunked", .{tmp.sub_path});
+    defer std.testing.allocator.free(dir_path);
+
+    var app = try App.init(std.testing.io, .{
+        .db_path = ":memory:",
+        .storage_dir = dir_path,
+        .encryption_key = utils.deriveKey("test-chunked-key"),
+    }, std.testing.allocator);
+    defer app.deinit();
+
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const upload_id = try app.initUpload(.{
+        .filename = "big.bin",
+        .delay_ms = 5_000,
+    });
+
+    const chunk0 = "A" ** 70_000; // > 64 KiB (2 frames inside 1 client chunk)
+    const chunk1 = "B" ** 30_000;
+
+    try std.testing.expect((try app.appendUploadChunk(upload_id, 0, false, chunk0, arena)) == null);
+    const paste = (try app.appendUploadChunk(upload_id, 1, true, chunk1, arena)) orelse return error.TestUnexpectedResult;
+
+    try std.testing.expectEqual(@as(u64, chunk0.len + chunk1.len), paste.size_bytes);
+
+    var row = (try app.getPaste(paste.id)) orelse return error.TestUnexpectedResult;
+    defer row.deinit();
+    const fetched = Paste.fromRow(&row);
+
+    const Sink = struct {
+        buf: std.ArrayList(u8) = .empty,
+        alloc: std.mem.Allocator,
+        pub fn write(self: *@This(), chunk: []const u8) !void {
+            try self.buf.appendSlice(self.alloc, chunk);
+        }
+    };
+    var sink = Sink{ .alloc = arena };
+    try app.streamPasteContent(paste.id, fetched, arena, &sink);
+    try std.testing.expectEqualStrings(chunk0 ++ chunk1, sink.buf.items);
 }
