@@ -60,6 +60,12 @@ pub fn handleCreatePaste(app: *App, req: *httpz.Request, res: *httpz.Response) !
         return;
     }
 
+    if (req.body_len + req.unread_body > utils.MAX_FILE_SIZE) {
+        res.status = 413;
+        try res.json(.{ .status = "error", .message = "payload exceeds 5 GB limit" }, .{});
+        return;
+    }
+
     const filename = req.header("x-filename");
     const password = req.header("x-password");
 

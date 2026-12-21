@@ -4,6 +4,7 @@ const Io = std.Io;
 // ─── Comptime Policy Constants & Invariants ──────────────────────────────────
 
 pub const MAX_TTL_MS: i64 = 24 * 60 * 60 * 1000; // 24 hours (strict global TTL)
+pub const MAX_FILE_SIZE: usize = 5 * 1024 * 1024 * 1024; // 5 GiB maximum payload/file size
 pub const ID_LENGTH: usize = 8;
 pub const CHUNK_SIZE: usize = 64 * 1024; // 64 KiB streaming chunk size
 pub const STREAM_MAGIC: [8]u8 = "KBIN01\x00\x01".*;
@@ -15,6 +16,7 @@ pub const PW_HASH_LEN: usize = 7 + SALT_LEN * 2 + 1 + DK_LEN * 2; // "pbkdf2$" +
 
 comptime {
     std.debug.assert(MAX_TTL_MS == 86_400_000);
+    std.debug.assert(MAX_FILE_SIZE == 5_368_709_120);
     std.debug.assert(CHUNK_SIZE >= 4096);
     std.debug.assert(PW_HASH_LEN == 104);
 }

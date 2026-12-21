@@ -29,11 +29,15 @@ pub fn main(init: std.process.Init) !void {
         cleanup_thread.join();
     }
 
-    // Configure HTTP server with lazy streaming for any-size file uploads
+    // Configure HTTP server with lazy streaming for up to 5 GiB uploads
     var server = try httpz.Server(*App).init(io, gpa, .{
         .address = .all(config.port),
+        .workers = .{
+            .large_buffer_size = utils.CHUNK_SIZE,
+        },
         .request = .{
             .lazy_read_size = utils.CHUNK_SIZE,
+            .max_body_size = utils.MAX_FILE_SIZE,
         },
         .timeout = .{
             .request = null,
