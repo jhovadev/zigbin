@@ -14,6 +14,15 @@ fn addSecurityHeaders(res: *httpz.Response) void {
     res.header("Referrer-Policy", "no-referrer");
 }
 
+fn logReq(io: std.Io, method: []const u8, path: []const u8, status: u16, start_ms: i64, detail: []const u8) void {
+    const elapsed = @max(0, utils.nowMs(io) - start_ms);
+    if (detail.len > 0) {
+        std.debug.print("[kawaiibin] {s} {s} -> {d} ({d}ms) {s}\n", .{ method, path, status, elapsed, detail });
+    } else {
+        std.debug.print("[kawaiibin] {s} {s} -> {d} ({d}ms)\n", .{ method, path, status, elapsed });
+    }
+}
+
 // ─── HTTP Handlers (Controller Layer) ───────────────────────────────────────
 
 /// GET / — Health check
@@ -46,6 +55,7 @@ pub fn handleCreatePaste(app: *App, req: *httpz.Request, res: *httpz.Response) !
     const now = utils.nowMs(app.io);
 
     if (!app.rate_limiter.check(client_ip, now)) {
+        logReq(app.io, "POST", "/p", 429, now, client_ip);
         res.status = 429;
         try res.json(.{
             .status = "error",
@@ -88,6 +98,7 @@ pub fn handleCreatePaste(app: *App, req: *httpz.Request, res: *httpz.Response) !
         null;
 
     var req_reader = try req.reader(60_000);
+    var io_reader = HttpzIoReader{ .inner = &req_reader };
     var id_buf: [utils.ID_LENGTH]u8 = undefined;
 
     const paste = app.createFromReader(.{
@@ -95,7 +106,7 @@ pub fn handleCreatePaste(app: *App, req: *httpz.Request, res: *httpz.Response) !
         .password = password,
         .delay_ms = delay_ms,
         .available_at = available_at,
-    }, &req_reader.interface, &id_buf, res.arena) catch |err| switch (err) {
+    }, &io_reader.interface, &id_buf, res.arena) catch |err| switch (err) {
         error.InvalidDelay => {
             res.status = 400;
             try res.json(.{
@@ -107,6 +118,7 @@ pub fn handleCreatePaste(app: *App, req: *httpz.Request, res: *httpz.Response) !
         else => return err,
     };
 
+    logReq(app.io, "POST", "/p", 201, now, paste.id);
     res.status = 201;
     try res.json(.{
         .id = paste.id,
@@ -163,6 +175,7 @@ pub fn handleUploadInit(app: *App, req: *httpz.Request, res: *httpz.Response) !v
         else => return err,
     };
 
+    logReq(app.io, "POST", "/p/upload/init", 200, now, id);
     res.status = 200;
     try res.json(.{
         .status = "ready",
@@ -194,28 +207,57 @@ pub fn handleUploadChunk(app: *App, req: *httpz.Request, res: *httpz.Response) !
     };
 
     const is_final = if (req.header("x-is-final")) |v| std.mem.eql(u8, v, "1") else false;
-    const body = req.body() orelse "";
+    const start_ms = utils.nowMs(app.io);
+    const body = blk: {
+        var req_reader = req.reader(30_000) catch |err| {
+            logReq(app.io, "POST", "/p/upload/chunk", 400, start_ms, @errorName(err));
+            res.status = 400;
+            try res.json(.{ .status = "error", .message = "failed to read chunk body" }, .{});
+            return;
+        };
+        const max_chunk: usize = 1024 * 1024; // 1 MiB safety cap per chunk
+        const buf = try res.arena.alloc(u8, max_chunk);
+        var total: usize = 0;
+        while (total < max_chunk) {
+            const n = req_reader.read(buf[total..]) catch |err| {
+                logReq(app.io, "POST", "/p/upload/chunk", 400, start_ms, @errorName(err));
+                res.status = 400;
+                try res.json(.{ .status = "error", .message = "incomplete chunk body" }, .{});
+                return;
+            };
+            if (n == 0) break;
+            total += n;
+        }
+        break :blk buf[0..total];
+    };
 
     const maybe_paste = app.appendUploadChunk(id, chunk_index, is_final, body, res.arena) catch |err| switch (err) {
         error.UploadNotFound => {
+            logReq(app.io, "POST", "/p/upload/chunk", 404, start_ms, id);
             res.status = 404;
             try res.json(.{ .status = "error", .message = "upload session not found" }, .{});
             return;
         },
         error.InvalidChunkOrder => {
+            logReq(app.io, "POST", "/p/upload/chunk", 409, start_ms, id);
             res.status = 409;
             try res.json(.{ .status = "error", .message = "invalid chunk order" }, .{});
             return;
         },
         error.PayloadTooLarge => {
+            logReq(app.io, "POST", "/p/upload/chunk", 413, start_ms, id);
             res.status = 413;
             try res.json(.{ .status = "error", .message = "payload exceeds 5 GB limit" }, .{});
             return;
         },
-        else => return err,
+        else => {
+            logReq(app.io, "POST", "/p/upload/chunk", 500, start_ms, @errorName(err));
+            return err;
+        },
     };
 
     if (maybe_paste) |paste| {
+        logReq(app.io, "POST", "/p/upload/chunk", 201, start_ms, paste.id);
         res.status = 201;
         try res.json(.{
             .id = paste.id,
@@ -229,6 +271,7 @@ pub fn handleUploadChunk(app: *App, req: *httpz.Request, res: *httpz.Response) !
             .status = "created",
         }, .{});
     } else {
+        logReq(app.io, "POST", "/p/upload/chunk", 200, start_ms, id);
         res.status = 200;
         try res.json(.{ .status = "ok", .chunk_index = chunk_index }, .{});
     }
@@ -317,6 +360,7 @@ pub fn handleGetPaste(app: *App, req: *httpz.Request, res: *httpz.Response) !voi
         res.content_type = .TEXT;
     }
 
+    logReq(app.io, "GET", "/p/:id", 200, now, id);
     res.status = 200;
 
     if (paste.size_bytes == 0 and paste.is_file) {
@@ -333,6 +377,7 @@ pub fn handleGetPaste(app: *App, req: *httpz.Request, res: *httpz.Response) !voi
     var sink = ChunkSink{ .response = res };
 
     app.streamPasteContent(id, paste, res.arena, &sink) catch |err| {
+        logReq(app.io, "GET", "/p/:id", 500, now, @errorName(err));
         if (!res.chunked) {
             res.status = 500;
             try res.json(.{
@@ -346,6 +391,25 @@ pub fn handleGetPaste(app: *App, req: *httpz.Request, res: *httpz.Response) !voi
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
+
+const HttpzIoReader = struct {
+    inner: *httpz.Request.Reader,
+    interface: std.Io.Reader = .{
+        .seek = 0,
+        .end = 0,
+        .buffer = &.{},
+        .vtable = &.{ .stream = streamFn },
+    },
+
+    fn streamFn(io_r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *HttpzIoReader = @alignCast(@fieldParentPtr("interface", io_r));
+        const buf = limit.slice(try w.writableSliceGreedy(1));
+        const n = self.inner.read(buf) catch return error.ReadFailed;
+        if (n == 0) return error.EndOfStream;
+        w.advance(n);
+        return n;
+    }
+};
 
 fn getClientIp(app: *App, req: *httpz.Request) []const u8 {
     if (app.config.trust_forwarded_for) {

@@ -67,10 +67,11 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print(
         \\
         \\  kawaiibin API · http://localhost:{d}
-        \\  policy: every paste & file deleted in 24h
+        \\  db: {s} · blobs: {s}
+        \\  policy: every paste & file deleted in 24h · max size: 5 GB
         \\  rate limit: {d} req/window per IP
         \\
-    , .{ config.port, config.rate_limit_max_tokens });
+    , .{ config.port, config.db_path, config.storage_dir, config.rate_limit_max_tokens });
 
     try server.listen();
 }
