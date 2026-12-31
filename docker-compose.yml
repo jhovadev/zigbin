@@ -1,17 +1,30 @@
 services:
   kawaiibin:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: kawaiibin-api
     ports:
-      - "5882:5882"
+      - "${KAWAIIBIN_PORT:-5882}:5882"
     volumes:
       - kawaiibin_data:/app/data
     environment:
-      - KAWAIIBIN_PORT=5882
-      - KAWAIIBIN_DB_PATH=/app/data/kawaiibin.db
-      - KAWAIIBIN_STORAGE_DIR=/app/data/blobs
-      - KAWAIIBIN_TRUST_PROXY=true
-      - KAWAIIBIN_CORS_ORIGIN=* # Set your web URL here (e.g. https://yourweb.com) to restrict API access
+      KAWAIIBIN_PORT: ${KAWAIIBIN_PORT:-5882}
+      KAWAIIBIN_DB_PATH: ${KAWAIIBIN_DB_PATH:-/app/data/kawaiibin.db}
+      KAWAIIBIN_STORAGE_DIR: ${KAWAIIBIN_STORAGE_DIR:-/app/data/blobs}
+      KAWAIIBIN_ENCRYPTION_KEY: ${KAWAIIBIN_ENCRYPTION_KEY:-}
+      KAWAIIBIN_RATE_LIMIT: ${KAWAIIBIN_RATE_LIMIT:-20}
+      KAWAIIBIN_RATE_WINDOW: ${KAWAIIBIN_RATE_WINDOW:-120000}
+      KAWAIIBIN_TRUST_PROXY: ${KAWAIIBIN_TRUST_PROXY:-false}
+      # Set to your web origin in production (e.g. https://kawaiibin.example.com)
+      KAWAIIBIN_CORS_ORIGIN: ${KAWAIIBIN_CORS_ORIGIN:-*}
     restart: unless-stopped
-  
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:5882/"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
 volumes:
   kawaiibin_data:

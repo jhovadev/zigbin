@@ -96,6 +96,7 @@ pub const PasteRepository = struct {
         defer self.mutex.unlock(self.io);
 
         try self.conn.exec("DELETE FROM pastes WHERE id = ?1", .{id});
+    }
 
     /// Atomically increments download count and returns the new count.
     pub fn incrementDownloadCount(self: *PasteRepository, id: []const u8) !i64 {
@@ -107,7 +108,6 @@ pub const PasteRepository = struct {
             return row.int(0);
         }
         return 0;
-    }
     }
 
     /// Collects IDs of expired pastes (up to `limit` at a time) so their blobs can be deleted.

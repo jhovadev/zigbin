@@ -26,7 +26,7 @@ comptime {
 const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
 const id_char_table: [256]bool = blk: {
-    var table = [_]bool{false} ** 256;
+    var table: [256]bool = @splat(false);
     for (charset) |c| {
         table[c] = true;
     }
@@ -533,4 +533,19 @@ test "encryptStream and decryptStream empty file" {
     }
 
     try std.testing.expectEqual(@as(usize, 0), sink.count);
+}
+
+
+pub fn isSafeKind(kind: []const u8) bool {
+    return std.mem.eql(u8, kind, "text") or std.mem.eql(u8, kind, "image") or
+        std.mem.eql(u8, kind, "audio") or std.mem.eql(u8, kind, "video") or std.mem.eql(u8, kind, "file");
+}
+
+test "isSafeKind accepts known kinds" {
+    try std.testing.expect(isSafeKind("text"));
+    try std.testing.expect(isSafeKind("image"));
+    try std.testing.expect(isSafeKind("audio"));
+    try std.testing.expect(isSafeKind("video"));
+    try std.testing.expect(isSafeKind("file"));
+    try std.testing.expect(!isSafeKind("exe"));
 }

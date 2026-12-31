@@ -104,7 +104,7 @@ pub const Config = struct {
     ttl_ms: i64 = utils.MAX_TTL_MS,
 
     /// AES-256-GCM master encryption key (always set at startup).
-    encryption_key: [32]u8 = [_]u8{0} ** 32,
+    encryption_key: [32]u8 = @splat(0),
 
     // ─── Rate Limiting ──────────────────────────────────────────────────
     rate_limit_max_tokens: u32 = 20,
@@ -544,6 +544,24 @@ pub const App = struct {
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
+
+test "Policy: resolveMaxDownloads accepts range" {
+    try std.testing.expectEqual(@as(?i64, null), try App.resolveMaxDownloads(null));
+    try std.testing.expectEqual(@as(?i64, 1), try App.resolveMaxDownloads(1));
+    try std.testing.expectEqual(@as(?i64, 10000), try App.resolveMaxDownloads(10000));
+    try std.testing.expectError(error.InvalidMaxDownloads, App.resolveMaxDownloads(0));
+    try std.testing.expectError(error.InvalidMaxDownloads, App.resolveMaxDownloads(-1));
+    try std.testing.expectError(error.InvalidMaxDownloads, App.resolveMaxDownloads(10001));
+}
+
+test "Policy: normalizeKind maps unknown to file" {
+    try std.testing.expectEqualStrings("text", App.normalizeKind("text"));
+    try std.testing.expectEqualStrings("image", App.normalizeKind("image"));
+    try std.testing.expectEqualStrings("audio", App.normalizeKind("audio"));
+    try std.testing.expectEqualStrings("video", App.normalizeKind("video"));
+    try std.testing.expectEqualStrings("file", App.normalizeKind("file"));
+    try std.testing.expectEqualStrings("file", App.normalizeKind("exe"));
+}
 test "Policy: resolveTimestamps enforces 24h TTL and < 24h delay" {
     const now: i64 = 1_700_000_000_000;
     const ok = try App.resolveTimestamps(now, 3_600_000, null);
@@ -574,7 +592,7 @@ test "App: createFromReader and streamPasteContent roundtrip" {
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
 
-    const payload = "Hello Kawaiibin! " ** 5000; // > 64 KiB
+    const payload = "Hello Kawaiibin! "**5000; // > 64 KiB
     var reader = Io.Reader.fixed(payload);
     var id_buf: [utils.ID_LENGTH]u8 = undefined;
 
@@ -627,8 +645,8 @@ test "App: chunked upload initUpload + appendUploadChunk + streamPasteContent ro
         .delay_ms = 5_000,
     });
 
-    const chunk0 = "A" ** 70_000; // > 64 KiB (2 frames inside 1 client chunk)
-    const chunk1 = "B" ** 30_000;
+    const chunk0 = "A"**70_000; // > 64 KiB (2 frames inside 1 client chunk)
+    const chunk1 = "B"**30_000;
 
     try std.testing.expect((try app.appendUploadChunk(upload_id, 0, false, chunk0, arena)) == null);
     const paste = (try app.appendUploadChunk(upload_id, 1, true, chunk1, arena)) orelse return error.TestUnexpectedResult;
