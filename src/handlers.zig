@@ -12,6 +12,8 @@ fn addSecurityHeaders(res: *httpz.Response) void {
     res.header("X-Content-Type-Options", "nosniff");
     res.header("X-Frame-Options", "DENY");
     res.header("Referrer-Policy", "no-referrer");
+    res.header("Permissions-Policy", "geolocation=(), microphone=(), camera=()");
+    res.header("Cross-Origin-Resource-Policy", "same-site");
 }
 
 fn logReq(io: std.Io, method: []const u8, path: []const u8, status: u16, start_ms: i64, detail: []const u8) void {
@@ -33,11 +35,33 @@ pub fn handleIndex(_: *App, _: *httpz.Request, res: *httpz.Response) !void {
         .status = "ok",
         .service = "kawaiibin",
         .ttl_hours = 24,
+        .max_size_gb = 5,
+        .cat = " /\\_/\\  ( o.o )  > ^ <  meow~",
         .endpoints = .{
             .create = "POST /p",
             .get = "GET /p/:id",
+            .chunked_init = "POST /p/upload/init",
+            .chunked_chunk = "POST /p/upload/:id/chunk",
+            .cat = "GET /cat",
         },
     }, .{});
+}
+
+/// GET /cat — kawaii ASCII cat
+pub fn handleCat(_: *App, _: *httpz.Request, res: *httpz.Response) !void {
+    addSecurityHeaders(res);
+    res.content_type = .TEXT;
+    res.status = 200;
+    res.body =
+        \\      /\_/\
+        \\     ( o.o )  < kawaiibin
+        \\     > ^ <    24h then poof~
+        \\    /|   |\
+        \\   (_|   |_)
+        \\
+        \\   meow! share safely.
+        \\
+    ;
 }
 
 /// POST /p — Create a new paste or file (streaming, any size, 24h TTL)
@@ -78,11 +102,21 @@ pub fn handleCreatePaste(app: *App, req: *httpz.Request, res: *httpz.Response) !
 
     const filename = req.header("x-filename");
     const password = req.header("x-password");
+    const kind = req.header("x-kind") orelse "file";
 
     const delay_ms: ?i64 = if (req.header("x-delay-ms")) |val|
         utils.parseInt(val) orelse {
             res.status = 400;
             try res.json(.{ .status = "error", .message = "invalid X-Delay-Ms header" }, .{});
+            return;
+        }
+    else
+        null;
+
+    const max_downloads: ?i64 = if (req.header("x-max-downloads")) |val|
+        utils.parseInt(val) orelse {
+            res.status = 400;
+            try res.json(.{ .status = "error", .message = "invalid X-Max-Downloads header" }, .{});
             return;
         }
     else
@@ -106,12 +140,22 @@ pub fn handleCreatePaste(app: *App, req: *httpz.Request, res: *httpz.Response) !
         .password = password,
         .delay_ms = delay_ms,
         .available_at = available_at,
+        .max_downloads = max_downloads,
+        .kind = kind,
     }, &io_reader.interface, &id_buf, res.arena) catch |err| switch (err) {
         error.InvalidDelay => {
             res.status = 400;
             try res.json(.{
                 .status = "error",
                 .message = "delay must be below 24 hours",
+            }, .{});
+            return;
+        },
+        error.InvalidMaxDownloads => {
+            res.status = 400;
+            try res.json(.{
+                .status = "error",
+                .message = "max downloads must be between 1 and 10000",
             }, .{});
             return;
         },
@@ -129,6 +173,8 @@ pub fn handleCreatePaste(app: *App, req: *httpz.Request, res: *httpz.Response) !
         .created_at = paste.created_at,
         .available_at = paste.available_at,
         .expires_at = paste.expires_at,
+        .max_downloads = paste.max_downloads,
+        .kind = paste.kind,
         .status = "created",
     }, .{});
 }
@@ -147,6 +193,7 @@ pub fn handleUploadInit(app: *App, req: *httpz.Request, res: *httpz.Response) !v
 
     const filename = req.header("x-filename");
     const password = req.header("x-password");
+    const kind = req.header("x-kind") orelse "file";
 
     const delay_ms: ?i64 = if (req.header("x-delay-ms")) |val|
         utils.parseInt(val) orelse {
@@ -157,14 +204,30 @@ pub fn handleUploadInit(app: *App, req: *httpz.Request, res: *httpz.Response) !v
     else
         null;
 
+    const max_downloads: ?i64 = if (req.header("x-max-downloads")) |val|
+        utils.parseInt(val) orelse {
+            res.status = 400;
+            try res.json(.{ .status = "error", .message = "invalid X-Max-Downloads header" }, .{});
+            return;
+        }
+    else
+        null;
+
     const id = app.initUpload(.{
         .filename = filename,
         .password = password,
         .delay_ms = delay_ms,
+        .max_downloads = max_downloads,
+        .kind = kind,
     }) catch |err| switch (err) {
         error.InvalidDelay => {
             res.status = 400;
             try res.json(.{ .status = "error", .message = "delay must be below 24 hours" }, .{});
+            return;
+        },
+        error.InvalidMaxDownloads => {
+            res.status = 400;
+            try res.json(.{ .status = "error", .message = "max downloads must be between 1 and 10000" }, .{});
             return;
         },
         error.TooManyPendingUploads => {
@@ -268,6 +331,8 @@ pub fn handleUploadChunk(app: *App, req: *httpz.Request, res: *httpz.Response) !
             .created_at = paste.created_at,
             .available_at = paste.available_at,
             .expires_at = paste.expires_at,
+            .max_downloads = paste.max_downloads,
+            .kind = paste.kind,
             .status = "created",
         }, .{});
     } else {
@@ -280,6 +345,15 @@ pub fn handleUploadChunk(app: *App, req: *httpz.Request, res: *httpz.Response) !
 /// GET /p/:id — Retrieve a paste or file (streaming)
 pub fn handleGetPaste(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     addSecurityHeaders(res);
+
+    // Light rate limit on reads to reduce scraping / brute-force ID probing.
+    const client_ip = getClientIp(app, req);
+    const now = utils.nowMs(app.io);
+    if (!app.rate_limiter.check(client_ip, now)) {
+        res.status = 429;
+        try res.json(.{ .status = "error", .message = "too many requests — please try again later" }, .{});
+        return;
+    }
 
     const id = req.param("id").?;
     if (!utils.isValidId(id)) {
@@ -296,13 +370,19 @@ pub fn handleGetPaste(app: *App, req: *httpz.Request, res: *httpz.Response) !voi
     defer row.deinit();
 
     const paste = Paste.fromRow(&row);
-    const now = utils.nowMs(app.io);
 
     // Check expiration & purge immediately if expired
     if (paste.isExpired(now)) {
         app.deletePaste(id, res.arena);
         res.status = 410;
         try res.json(.{ .status = "error", .message = "expired and deleted" }, .{});
+        return;
+    }
+
+    if (paste.hasDownloadLimitReached()) {
+        app.deletePaste(id, res.arena);
+        res.status = 410;
+        try res.json(.{ .status = "error", .message = "download limit reached" }, .{});
         return;
     }
 
@@ -349,6 +429,14 @@ pub fn handleGetPaste(app: *App, req: *httpz.Request, res: *httpz.Response) !voi
         const exp_str = try std.fmt.allocPrint(res.arena, "{d}", .{exp});
         res.header("X-Expires-At", exp_str);
     }
+    if (paste.max_downloads) |md| {
+        const md_str = try std.fmt.allocPrint(res.arena, "{d}", .{md});
+        res.header("X-Max-Downloads", md_str);
+    }
+    const dc_str = try std.fmt.allocPrint(res.arena, "{d}", .{paste.download_count});
+    res.header("X-Download-Count", dc_str);
+    const kind_dup = try res.arena.dupe(u8, paste.kind);
+    res.header("X-Kind", kind_dup);
 
     if (paste.filename) |fname| {
         const fname_dup = try res.arena.dupe(u8, fname);
@@ -363,8 +451,30 @@ pub fn handleGetPaste(app: *App, req: *httpz.Request, res: *httpz.Response) !voi
     logReq(app.io, "GET", "/p/:id", 200, now, id);
     res.status = 200;
 
+    // Count only when explicitly consumed (download/consume=1). Metadata previews don't consume.
+    const qs = req.query() catch null;
+    const consume = if (qs) |q| blk: {
+        const d = q.get("download") orelse q.get("consume") orelse "0";
+        break :blk (std.mem.eql(u8, d, "1") or std.mem.eql(u8, d, "true"));
+    } else false;
+
+    var new_count: i64 = @intCast(paste.download_count);
+    if (consume) {
+        new_count = app.consumeDownload(id) catch @intCast(paste.download_count);
+        if (paste.max_downloads) |maxd| {
+            if (new_count >= maxd) {
+                res.header("X-Last-Download", "1");
+            }
+        }
+    }
+
     if (paste.size_bytes == 0 and paste.is_file) {
         res.body = "";
+        if (consume) {
+            if (paste.max_downloads) |maxd| {
+                if (new_count >= maxd) app.deletePaste(id, res.arena);
+            }
+        }
         return;
     }
 
@@ -388,6 +498,14 @@ pub fn handleGetPaste(app: *App, req: *httpz.Request, res: *httpz.Response) !voi
         }
         return;
     };
+
+    if (consume) {
+        if (paste.max_downloads) |maxd| {
+            if (new_count >= maxd) {
+                app.deletePaste(id, res.arena);
+            }
+        }
+    }
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────

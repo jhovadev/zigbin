@@ -21,14 +21,19 @@ pub const Paste = struct {
     created_at: i64,
     available_at: ?i64,
     expires_at: ?i64,
+    max_downloads: ?i64,
+    download_count: u64,
+    kind: []const u8,
 
     /// Row columns:
     /// 0=content, 1=filename, 2=password_hash, 3=encrypted,
-    /// 4=is_file, 5=size_bytes, 6=created_at, 7=available_at, 8=expires_at
+    /// 4=is_file, 5=size_bytes, 6=created_at, 7=available_at, 8=expires_at,
+    /// 9=max_downloads, 10=download_count, 11=kind
     pub fn fromRow(row: *zqlite.Row) Paste {
         const raw_content = row.text(0);
         const raw_filename = row.nullableText(1);
         const raw_pw_hash = row.nullableText(2);
+        const raw_kind = row.nullableText(11);
 
         return .{
             .id = "",
@@ -41,6 +46,9 @@ pub const Paste = struct {
             .created_at = row.int(6),
             .available_at = row.nullableInt(7),
             .expires_at = row.nullableInt(8),
+            .max_downloads = row.nullableInt(9),
+            .download_count = @intCast(@max(0, row.int(10))),
+            .kind = if (raw_kind) |k| std.mem.sliceTo(k, 0) else "file",
         };
     }
 
@@ -61,6 +69,13 @@ pub const Paste = struct {
         }
         return false;
     }
+
+    pub fn hasDownloadLimitReached(self: Paste) bool {
+        if (self.max_downloads) |maxd| {
+            return @as(i64, @intCast(self.download_count)) >= maxd;
+        }
+        return false;
+    }
 };
 
 pub const CreateStreamOptions = struct {
@@ -68,10 +83,13 @@ pub const CreateStreamOptions = struct {
     password: ?[]const u8 = null,
     delay_ms: ?i64 = null,
     available_at: ?i64 = null,
+    max_downloads: ?i64 = null,
+    kind: []const u8 = "file",
 };
 
 pub const PolicyError = error{
     InvalidDelay,
+    InvalidMaxDownloads,
 };
 
 // ─── Configuration ──────────────────────────────────────────────────────────
@@ -112,6 +130,8 @@ pub const PendingUpload = struct {
     created_at: i64,
     available_at: ?i64,
     expires_at: i64,
+    max_downloads: ?i64,
+    kind: []u8,
 };
 
 pub const App = struct {
@@ -148,8 +168,10 @@ pub const App = struct {
         while (it.next()) |entry| {
             self.allocator.free(entry.value_ptr.id);
             if (entry.value_ptr.filename) |f| self.allocator.free(f);
+            self.allocator.free(entry.value_ptr.kind);
         }
         self.pending_uploads.deinit();
+        self.rate_limiter.cleanupAll();
         self.rate_limiter.deinit();
         self.repo.deinit();
     }
@@ -185,6 +207,22 @@ pub const App = struct {
         };
     }
 
+    pub fn resolveMaxDownloads(raw: ?i64) PolicyError!?i64 {
+        if (raw) |v| {
+            if (v < 1 or v > 10_000) return error.InvalidMaxDownloads;
+            return v;
+        }
+        return null;
+    }
+
+    pub fn normalizeKind(raw: []const u8) []const u8 {
+        if (std.mem.eql(u8, raw, "text")) return "text";
+        if (std.mem.eql(u8, raw, "image")) return "image";
+        if (std.mem.eql(u8, raw, "audio")) return "audio";
+        if (std.mem.eql(u8, raw, "video")) return "video";
+        return "file";
+    }
+
     /// Streams content from `reader` directly into an encrypted `.kbin` file on disk
     /// in O(1) memory, then records metadata in SQLite.
     pub fn createFromReader(
@@ -196,6 +234,8 @@ pub const App = struct {
     ) !Paste {
         const now = utils.nowMs(self.io);
         const ts = try resolveTimestamps(now, opts.delay_ms, opts.available_at);
+        const max_downloads = try resolveMaxDownloads(opts.max_downloads);
+        const kind = normalizeKind(opts.kind);
 
         const id = utils.generateId(self.io, id_buf);
 
@@ -239,6 +279,9 @@ pub const App = struct {
             .created_at = now,
             .available_at = ts.available_at,
             .expires_at = ts.expires_at,
+            .max_downloads = max_downloads,
+            .download_count = 0,
+            .kind = kind,
         };
 
         try self.repo.insert(paste);
@@ -249,6 +292,8 @@ pub const App = struct {
     pub fn initUpload(self: *App, opts: CreateStreamOptions) ![]const u8 {
         const now = utils.nowMs(self.io);
         const ts = try resolveTimestamps(now, opts.delay_ms, opts.available_at);
+        const max_downloads = try resolveMaxDownloads(opts.max_downloads);
+        const kind = normalizeKind(opts.kind);
 
         var id_buf: [utils.ID_LENGTH]u8 = undefined;
         const id_slice = utils.generateId(self.io, &id_buf);
@@ -281,6 +326,8 @@ pub const App = struct {
 
         const base_nonce = try utils.writeStreamHeader(self.io, file);
         file.close(self.io);
+        const kind_owned = try self.allocator.dupe(u8, kind);
+        errdefer self.allocator.free(kind_owned);
 
         self.uploads_mutex.lockUncancelable(self.io);
         defer self.uploads_mutex.unlock(self.io);
@@ -299,6 +346,8 @@ pub const App = struct {
             .created_at = now,
             .available_at = ts.available_at,
             .expires_at = ts.expires_at,
+            .max_downloads = max_downloads,
+            .kind = kind_owned,
         });
 
         return id_owned;
@@ -374,6 +423,7 @@ pub const App = struct {
         defer {
             self.allocator.free(removed.id);
             if (removed.filename) |f| self.allocator.free(f);
+            self.allocator.free(removed.kind);
         }
 
         const paste: Paste = .{
@@ -387,6 +437,9 @@ pub const App = struct {
             .created_at = removed.created_at,
             .available_at = removed.available_at,
             .expires_at = removed.expires_at,
+            .max_downloads = removed.max_downloads,
+            .download_count = 0,
+            .kind = try arena.dupe(u8, removed.kind),
         };
 
         try self.repo.insert(paste);
@@ -395,6 +448,10 @@ pub const App = struct {
 
     pub fn getPaste(self: *App, id: []const u8) !?zqlite.Row {
         return try self.repo.findById(id);
+    }
+
+    pub fn consumeDownload(self: *App, id: []const u8) !i64 {
+        return try self.repo.incrementDownloadCount(id);
     }
 
     /// Streams decrypted chunks of a paste/file into `sink` (which must have `write([]const u8) !void`).
@@ -452,6 +509,32 @@ pub const App = struct {
 
         try self.repo.deleteExpired(now);
         self.rate_limiter.cleanup(now);
+
+        // Cleanup stale pending uploads (abandoned chunked sessions).
+        self.uploads_mutex.lockUncancelable(self.io);
+        defer self.uploads_mutex.unlock(self.io);
+        var stale: std.ArrayList([]const u8) = .empty;
+        defer stale.deinit(self.allocator);
+        var it = self.pending_uploads.iterator();
+        while (it.next()) |entry| {
+            // Drop sessions older than 1 hour or already past expires_at.
+            if ((now - entry.value_ptr.created_at) > 60 * 60 * 1000 or now >= entry.value_ptr.expires_at) {
+                stale.append(self.allocator, entry.key_ptr.*) catch continue;
+            }
+        }
+        for (stale.items) |key| {
+            if (self.pending_uploads.fetchRemove(key)) |removed| {
+                const v = removed.value;
+                const blob_path = self.blobPathAlloc(self.allocator, v.id) catch null;
+                if (blob_path) |p| {
+                    Io.Dir.cwd().deleteFile(self.io, p) catch {};
+                    self.allocator.free(p);
+                }
+                self.allocator.free(v.id);
+                if (v.filename) |f| self.allocator.free(f);
+                self.allocator.free(v.kind);
+            }
+        }
     }
 
     fn blobPathAlloc(self: *App, allocator: std.mem.Allocator, id: []const u8) ![]u8 {

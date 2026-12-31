@@ -85,6 +85,16 @@ pub const RateLimiter = struct {
         self.cleanupLocked(now_ms);
     }
 
+    pub fn cleanupAll(self: *RateLimiter) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var it = self.buckets.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+        }
+        self.buckets.clearRetainingCapacity();
+    }
+
     fn cleanupLocked(self: *RateLimiter, now_ms: i64) void {
         var to_remove: std.ArrayList([]const u8) = .empty;
         defer to_remove.deinit(self.allocator);

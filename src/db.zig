@@ -21,7 +21,10 @@ pub const PasteRepository = struct {
         \\     size_bytes    INTEGER DEFAULT 0,
         \\     created_at    INTEGER NOT NULL,
         \\     available_at  INTEGER,
-        \\     expires_at    INTEGER
+        \\     expires_at    INTEGER,
+        \\     max_downloads INTEGER,
+        \\     download_count INTEGER DEFAULT 0,
+        \\     kind          TEXT DEFAULT 'file'
         \\ )
     ;
 
@@ -39,6 +42,9 @@ pub const PasteRepository = struct {
         // Safe schema migrations for existing databases
         conn.exec("ALTER TABLE pastes ADD COLUMN is_file INTEGER DEFAULT 0;", .{}) catch {};
         conn.exec("ALTER TABLE pastes ADD COLUMN size_bytes INTEGER DEFAULT 0;", .{}) catch {};
+        conn.exec("ALTER TABLE pastes ADD COLUMN max_downloads INTEGER;", .{}) catch {};
+        conn.exec("ALTER TABLE pastes ADD COLUMN download_count INTEGER DEFAULT 0;", .{}) catch {};
+        conn.exec("ALTER TABLE pastes ADD COLUMN kind TEXT DEFAULT 'file';", .{}) catch {};
         conn.exec("CREATE INDEX IF NOT EXISTS idx_pastes_expires_at ON pastes(expires_at);", .{}) catch {};
 
         return .{ .io = io, .conn = conn };
@@ -53,7 +59,7 @@ pub const PasteRepository = struct {
         defer self.mutex.unlock(self.io);
 
         try self.conn.exec(
-            "INSERT INTO pastes (id, content, filename, password_hash, encrypted, is_file, size_bytes, created_at, available_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO pastes (id, content, filename, password_hash, encrypted, is_file, size_bytes, created_at, available_at, expires_at, max_downloads, download_count, kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             .{
                 paste.id,
                 paste.content,
@@ -65,6 +71,9 @@ pub const PasteRepository = struct {
                 paste.created_at,
                 paste.available_at,
                 paste.expires_at,
+                paste.max_downloads,
+                @as(i64, @intCast(paste.download_count)),
+                paste.kind,
             },
         );
     }
@@ -76,7 +85,7 @@ pub const PasteRepository = struct {
         defer self.mutex.unlock(self.io);
 
         return try self.conn.row(
-            "SELECT content, filename, password_hash, encrypted, is_file, size_bytes, created_at, available_at, expires_at FROM pastes WHERE id = ?1",
+            "SELECT content, filename, password_hash, encrypted, is_file, size_bytes, created_at, available_at, expires_at, max_downloads, download_count, kind FROM pastes WHERE id = ?1",
             .{id},
         );
     }
@@ -87,6 +96,18 @@ pub const PasteRepository = struct {
         defer self.mutex.unlock(self.io);
 
         try self.conn.exec("DELETE FROM pastes WHERE id = ?1", .{id});
+
+    /// Atomically increments download count and returns the new count.
+    pub fn incrementDownloadCount(self: *PasteRepository, id: []const u8) !i64 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.conn.exec("UPDATE pastes SET download_count = COALESCE(download_count,0) + 1 WHERE id = ?1", .{id});
+        if (try self.conn.row("SELECT download_count FROM pastes WHERE id = ?1", .{id})) |row| {
+            defer row.deinit();
+            return row.int(0);
+        }
+        return 0;
+    }
     }
 
     /// Collects IDs of expired pastes (up to `limit` at a time) so their blobs can be deleted.
