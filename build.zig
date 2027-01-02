@@ -60,13 +60,13 @@ pub fn build(b: *std.Build) void {
     //
     //
 
-    // httpz implementation for 0.16
+    // httpz implementation for 0.17
     const httpz = b.dependency("httpz", .{
         .target = target,
         .optimize = optimize,
     });
 
-    // zqlite implementation for 0.16
+    // zqlite implementation for 0.17
     const zqlite = b.dependency("zqlite", .{
         .target = target,
         .optimize = optimize,

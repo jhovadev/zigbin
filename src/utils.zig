@@ -194,6 +194,10 @@ pub const overhead = nonce_len + tag_len; // 28
 /// Derives a 32-byte encryption key from a passphrase using SHA-256.
 pub fn deriveKey(passphrase: []const u8) [32]u8 {
     var key: [32]u8 = undefined;
+    // SHA256 at comptime may exceed branch quota on Zig 0.17 for some inputs.
+    if (@inComptime()) {
+        @setEvalBranchQuota(10000);
+    }
     std.crypto.hash.sha2.Sha256.hash(passphrase, &key, .{});
     return key;
 }
@@ -475,7 +479,14 @@ test "encryptStream and decryptStream roundtrip" {
     defer tmp.cleanup();
 
     const key = deriveKey("stream-test-key");
-    const payload = "Kawaiibin streaming test payload! " ** 3000; // > 64 KiB (multi-chunk)
+    const payload = blk: {
+        var b: [35 * 3000]u8 = undefined;
+        const unit = "Kawaiibin streaming test payload! ";
+        for (0..3000) |i| {
+            @memcpy(b[i * unit.len ..][0..unit.len], unit);
+        }
+        break :blk b[0..];
+    };
     var reader = std.Io.Reader.fixed(payload);
 
     {
