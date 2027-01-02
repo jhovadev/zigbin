@@ -50,8 +50,8 @@ pub fn main(init: std.process.Init) !void {
 
     const cors = try server.middleware(httpz.middleware.Cors, .{
         .origin = config.cors_origin orelse "*",
-        .methods = "GET,POST,OPTIONS",
-        .headers = "Content-Type,X-Filename,X-Password,X-Delay-Ms,X-Available-At,X-Chunk-Index,X-Is-Final,X-Max-Downloads,X-Kind",
+        .methods = "GET,POST,PATCH,DELETE,OPTIONS",
+        .headers = "Content-Type,X-Filename,X-Password,X-Delay-Ms,X-Available-At,X-Chunk-Index,X-Is-Final,X-Max-Downloads,X-Kind,X-Owner-Token,X-Viewer-Token,X-Item-Password",
     });
 
     var router = try server.router(.{
@@ -64,6 +64,18 @@ pub fn main(init: std.process.Init) !void {
     router.post("/p/upload/init", handlers.handleUploadInit, .{});
     router.post("/p/upload/:id/chunk", handlers.handleUploadChunk, .{});
     router.get("/p/:id", handlers.handleGetPaste, .{});
+
+    // Live sharing sessions (1 host -> N viewers)
+    router.post("/api/sessions", handlers.handleCreateSession, .{});
+    router.get("/api/sessions/:id", handlers.handleGetSession, .{});
+    router.post("/api/sessions/:id/auth", handlers.handleSessionAuth, .{});
+    router.get("/api/sessions/:id/events", handlers.handleSessionEvents, .{});
+    router.post("/api/sessions/:id/items", handlers.handleCreateSessionItem, .{});
+    router.patch("/api/sessions/:id/items/:item_id", handlers.handlePatchSessionItem, .{});
+    router.delete("/api/sessions/:id/items/:item_id", handlers.handleDeleteSessionItem, .{});
+    router.get("/api/sessions/:id/items/:item_id/content", handlers.handleGetSessionItemContent, .{});
+    router.patch("/api/sessions/:id", handlers.handlePatchSession, .{});
+    router.delete("/api/sessions/:id", handlers.handleDeleteSession, .{});
 
     std.debug.print(
         \\
